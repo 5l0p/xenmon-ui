@@ -1,0 +1,495 @@
+/*
+ * xenmon - Plan 9 style Xen CPU monitor
+ * Per-domain scrolling histogram using X11 + Xft
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>   /* strcasecmp */
+#include <unistd.h>
+#include <math.h>
+#include <sys/select.h>
+#include <sys/time.h>
+
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/Xatom.h>
+#include <X11/keysym.h>
+#include <X11/Xft/Xft.h>
+
+/* ── Layout ───────────────────────────────────────────────────────────── */
+#define DEFAULT_GRAPH_H  55
+#define SEP_H            1
+#define POLL_SEC         3
+#define MAX_DOMAINS      64
+#define HISTORY_MAX      2000
+
+/* ── Colors ───────────────────────────────────────────────────────────── */
+#define COL_BG      0x1E1E1E
+#define COL_GBKG    0x252526
+#define COL_SEP     0x3F3F46
+#define COL_LABEL   0xCCCCCC
+
+/* Fallback palette when qvm-ls has no entry for a domain */
+static const unsigned long PALETTE[] = {
+    0x0078D4, 0x107C10, 0xC7A008, 0xDA3B01,
+    0x9B4F96, 0x00B7C3, 0xE74856, 0x00CC6A
+};
+#define PALETTE_N ((int)(sizeof(PALETTE)/sizeof(PALETTE[0])))
+
+/* ── Domain data ──────────────────────────────────────────────────────── */
+typedef struct {
+    char          name[64];
+    float         history[HISTORY_MAX];
+    int           head;
+    int           count;
+    unsigned long vm_color;   /* actual RGB from qvm-ls or fallback palette */
+    int           alive;
+} Domain;
+
+static Domain domains[MAX_DOMAINS];
+static int    n_domains    = 0;
+static int    show_dom0    = 0;
+static int    color_counter = 0;
+
+/* ── X11 globals ──────────────────────────────────────────────────────── */
+static Display  *dpy;
+static int       screen;
+static Window    win;
+static Pixmap    pix;
+static GC        gc;
+static XftDraw  *xft_draw_pix;
+static XftFont  *font;
+static Atom      wm_delete;
+
+static int win_w    = 640;
+static int win_h    = DEFAULT_GRAPH_H + SEP_H;
+static int pix_valid = 0;
+
+/* ── Color helpers ────────────────────────────────────────────────────── */
+typedef struct { unsigned long rgb; unsigned long pixel; } ColorCache;
+static ColorCache color_cache[128];
+static int        color_cache_n = 0;
+
+static unsigned long alloc_color(unsigned long rgb)
+{
+    for (int i = 0; i < color_cache_n; i++)
+        if (color_cache[i].rgb == rgb)
+            return color_cache[i].pixel;
+
+    XColor xc;
+    xc.red   = ((rgb >> 16) & 0xFF) * 257;
+    xc.green = ((rgb >>  8) & 0xFF) * 257;
+    xc.blue  = ( rgb        & 0xFF) * 257;
+    xc.flags = DoRed | DoGreen | DoBlue;
+    XAllocColor(dpy, DefaultColormap(dpy, screen), &xc);
+
+    if (color_cache_n < 128) {
+        color_cache[color_cache_n].rgb   = rgb;
+        color_cache[color_cache_n].pixel = xc.pixel;
+        color_cache_n++;
+    }
+    return xc.pixel;
+}
+
+static XftColor xft_color(unsigned long rgb)
+{
+    XftColor c;
+    XRenderColor rc;
+    rc.red   = ((rgb >> 16) & 0xFF) * 257;
+    rc.green = ((rgb >>  8) & 0xFF) * 257;
+    rc.blue  = ( rgb        & 0xFF) * 257;
+    rc.alpha = 0xFFFF;
+    XftColorAllocValue(dpy, DefaultVisual(dpy, screen),
+                       DefaultColormap(dpy, screen), &rc, &c);
+    return c;
+}
+
+/*
+ * Boost very dark colors so they are visible on COL_GBKG (#252526).
+ * Perceived luminance threshold ~60 (out of 255).
+ */
+static unsigned long ensure_visible(unsigned long rgb)
+{
+    int r = (rgb >> 16) & 0xFF;
+    int g = (rgb >>  8) & 0xFF;
+    int b =  rgb        & 0xFF;
+    int lum = (r * 299 + g * 587 + b * 114) / 1000;
+    if (lum < 60) {
+        float f = (lum > 0) ? (80.0f / lum) : 10.0f;
+        r = (int)(r * f); if (r > 220) r = 220;
+        g = (int)(g * f); if (g > 220) g = 220;
+        b = (int)(b * f); if (b > 220) b = 220;
+        /* push black (0,0,0) to a neutral mid-gray */
+        if (r < 80 && g < 80 && b < 80) { r = 90; g = 90; b = 90; }
+    }
+    return ((unsigned long)r << 16) | ((unsigned long)g << 8) | (unsigned long)b;
+}
+
+/* ── Qubes label name → RGB ───────────────────────────────────────────── */
+static unsigned long label_to_color(const char *label)
+{
+    /* Standard Qubes 8 labels */
+    if (!strcasecmp(label, "red"))    return 0xCC0000;
+    if (!strcasecmp(label, "orange")) return 0xF57900;
+    if (!strcasecmp(label, "yellow")) return 0xEDD400;
+    if (!strcasecmp(label, "green"))  return 0x73D216;
+    if (!strcasecmp(label, "gray"))   return 0x888A85;
+    if (!strcasecmp(label, "grey"))   return 0x888A85;
+    if (!strcasecmp(label, "blue"))   return 0x3465A4;
+    if (!strcasecmp(label, "purple")) return 0x75507B;
+    if (!strcasecmp(label, "black"))  return 0x000000; /* boosted by ensure_visible */
+
+    /* CSS named colors seen in this setup */
+    if (!strcasecmp(label, "darkslategray"))      return 0x2F4F4F;
+    if (!strcasecmp(label, "darkslategrey"))      return 0x2F4F4F;
+    if (!strcasecmp(label, "mediumspringgreen"))  return 0x00FA9A;
+    if (!strcasecmp(label, "aqua"))               return 0x00FFFF;
+    if (!strcasecmp(label, "cyan"))               return 0x00FFFF;
+    if (!strcasecmp(label, "pink"))               return 0xFF69B4;
+    if (!strcasecmp(label, "hotpink"))            return 0xFF69B4;
+    if (!strcasecmp(label, "burgundy"))           return 0x800020;
+    if (!strcasecmp(label, "lime"))               return 0x00FF00;
+    if (!strcasecmp(label, "limegreen"))          return 0x32CD32;
+    if (!strcasecmp(label, "maroon"))             return 0x800000;
+    if (!strcasecmp(label, "darkgreen"))          return 0x006400;
+    if (!strcasecmp(label, "fuchia"))             return 0xFF00FF; /* user's spelling */
+    if (!strcasecmp(label, "fuchsia"))            return 0xFF00FF;
+    if (!strcasecmp(label, "magenta"))            return 0xFF00FF;
+    if (!strcasecmp(label, "teal"))               return 0x008080;
+    if (!strcasecmp(label, "navy"))               return 0x000080;
+    if (!strcasecmp(label, "olive"))              return 0x808000;
+    if (!strcasecmp(label, "silver"))             return 0xC0C0C0;
+    if (!strcasecmp(label, "white"))              return 0xFFFFFF;
+    if (!strcasecmp(label, "coral"))              return 0xFF7F50;
+    if (!strcasecmp(label, "salmon"))             return 0xFA8072;
+    if (!strcasecmp(label, "gold"))               return 0xFFD700;
+    if (!strcasecmp(label, "violet"))             return 0xEE82EE;
+    if (!strcasecmp(label, "indigo"))             return 0x4B0082;
+
+    return 0; /* unknown — caller uses palette fallback */
+}
+
+/* ── Load colors from qvm-ls ──────────────────────────────────────────── */
+static void load_qubes_colors(void)
+{
+    FILE *fp = popen("qvm-ls --raw-data -O name,label 2>/dev/null", "r");
+    if (!fp) return;
+
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        line[strcspn(line, "\n\r")] = '\0';
+
+        char *sep = strchr(line, '|');
+        if (!sep) continue;
+        *sep = '\0';
+        const char *vmname = line;
+        const char *label  = sep + 1;
+
+        if (strcmp(vmname, "NAME") == 0) continue; /* header */
+        if (!*vmname || !*label)         continue;
+
+        unsigned long col = label_to_color(label);
+
+        for (int i = 0; i < n_domains; i++) {
+            if (strcmp(domains[i].name, vmname) == 0) {
+                domains[i].vm_color = ensure_visible(col ? col :
+                                        PALETTE[i % PALETTE_N]);
+                break;
+            }
+        }
+    }
+    pclose(fp);
+}
+
+/* ── Domain management ────────────────────────────────────────────────── */
+static Domain *find_or_create(const char *name)
+{
+    for (int i = 0; i < n_domains; i++)
+        if (strcmp(domains[i].name, name) == 0)
+            return &domains[i];
+
+    if (n_domains >= MAX_DOMAINS)
+        return NULL;
+
+    Domain *d = &domains[n_domains++];
+    memset(d, 0, sizeof(*d));
+    snprintf(d->name, sizeof(d->name), "%s", name);
+    /* palette fallback until qvm-ls runs */
+    d->vm_color = ensure_visible(PALETTE[color_counter++ % PALETTE_N]);
+    return d;
+}
+
+static void push_sample(Domain *d, float pct)
+{
+    d->history[d->head] = pct;
+    d->head = (d->head + 1) % HISTORY_MAX;
+    if (d->count < HISTORY_MAX)
+        d->count++;
+}
+
+static void remove_dead(void)
+{
+    int j = 0;
+    for (int i = 0; i < n_domains; i++)
+        if (domains[i].alive)
+            domains[j++] = domains[i];
+    n_domains = j;
+}
+
+/* ── xentop polling ───────────────────────────────────────────────────── */
+static void poll_xentop(void)
+{
+    FILE *fp = popen("xentop -f -b -i1 2>/dev/null", "r");
+    if (!fp) return;
+
+    for (int i = 0; i < n_domains; i++)
+        domains[i].alive = 0;
+
+    char line[512];
+    int header_seen = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (!header_seen) {
+            if (strstr(line, "NAME"))
+                header_seen = 1;
+            continue;
+        }
+
+        char  name[64];
+        float cpu_pct = 0.0f;
+        if (sscanf(line, "%63s %*s %*f %f", name, &cpu_pct) < 2)
+            continue;
+
+        if (!show_dom0 && strcmp(name, "Domain-0") == 0)
+            continue;
+
+        if (!isfinite(cpu_pct) || cpu_pct < 0.0f)
+            cpu_pct = 0.0f;
+
+        Domain *d = find_or_create(name);
+        if (!d) continue;
+
+        d->alive = 1;
+        push_sample(d, cpu_pct);
+    }
+    pclose(fp);
+
+    remove_dead();
+    load_qubes_colors();
+}
+
+/* ── Motif / EWMH window hints ────────────────────────────────────────── */
+typedef struct {
+    unsigned long flags, functions, decorations;
+    long          inputMode;
+    unsigned long status;
+} MWMHints;
+
+static void set_wm_hints(void)
+{
+    Atom mwm = XInternAtom(dpy, "_MOTIF_WM_HINTS", False);
+    MWMHints h = {0};
+    h.flags       = 2UL;
+    h.decorations = 0UL;
+    XChangeProperty(dpy, win, mwm, mwm, 32, PropModeReplace,
+                    (unsigned char *)&h, 5);
+
+    Atom net_type    = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE",         False);
+    Atom net_utility = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_UTILITY", False);
+    XChangeProperty(dpy, win, net_type, XA_ATOM, 32, PropModeReplace,
+                    (unsigned char *)&net_utility, 1);
+}
+
+/* ── Rendering ────────────────────────────────────────────────────────── */
+static void ensure_pixmap(void)
+{
+    if (!pix_valid) {
+        pix = XCreatePixmap(dpy, win, win_w, win_h,
+                            DefaultDepth(dpy, screen));
+        if (xft_draw_pix) XftDrawDestroy(xft_draw_pix);
+        xft_draw_pix = XftDrawCreate(dpy, pix,
+                                     DefaultVisual(dpy, screen),
+                                     DefaultColormap(dpy, screen));
+        pix_valid = 1;
+    }
+}
+
+static void redraw(void)
+{
+    ensure_pixmap();
+
+    int n       = n_domains > 0 ? n_domains : 1;
+    int band_h  = win_h / n;
+    if (band_h < SEP_H + 2) band_h = SEP_H + 2;
+    int graph_h = band_h - SEP_H;
+    int gw      = win_w > 0 ? win_w : 1;
+
+    /* background */
+    XSetForeground(dpy, gc, alloc_color(COL_BG));
+    XFillRectangle(dpy, pix, gc, 0, 0, win_w, win_h);
+
+    for (int di = 0; di < n_domains; di++) {
+        Domain *d        = &domains[di];
+        int     band_top = di * band_h;
+
+        /* graph background */
+        XSetForeground(dpy, gc, alloc_color(COL_GBKG));
+        XFillRectangle(dpy, pix, gc, 0, band_top, gw, graph_h);
+
+        /* separator */
+        XSetForeground(dpy, gc, alloc_color(COL_SEP));
+        XFillRectangle(dpy, pix, gc, 0, band_top + graph_h, gw, SEP_H);
+
+        /* histogram bars */
+        XSetForeground(dpy, gc, alloc_color(d->vm_color));
+
+        int samples = d->count < gw ? d->count : gw;
+        int start   = (d->head - samples + HISTORY_MAX) % HISTORY_MAX;
+
+        for (int xi = 0; xi < samples; xi++) {
+            int   idx   = (start + xi) % HISTORY_MAX;
+            float pct   = d->history[idx];
+            if (pct < 0.0f) continue;
+            if (pct > 100.0f) pct = 100.0f;
+
+            /* always draw at least 1px so idle domains show the timeline */
+            int bar_h = (int)(pct / 100.0f * graph_h + 0.5f);
+            if (bar_h < 1) bar_h = 1;
+
+            int sx = (gw - samples) + xi;
+            int sy = band_top + graph_h - bar_h;
+            XFillRectangle(dpy, pix, gc, sx, sy, 1, bar_h);
+        }
+
+        /* label overlaid on graph (shadow + text) */
+        {
+            int ty = band_top + font->ascent + 2;
+
+            XftColor shadow = xft_color(0x000000);
+            XftDrawString8(xft_draw_pix, &shadow, font, 5, ty + 1,
+                           (FcChar8 *)d->name, strlen(d->name));
+            XftColorFree(dpy, DefaultVisual(dpy, screen),
+                         DefaultColormap(dpy, screen), &shadow);
+
+            XftColor fc = xft_color(COL_LABEL);
+            XftDrawString8(xft_draw_pix, &fc, font, 4, ty,
+                           (FcChar8 *)d->name, strlen(d->name));
+            XftColorFree(dpy, DefaultVisual(dpy, screen),
+                         DefaultColormap(dpy, screen), &fc);
+        }
+    }
+
+    XCopyArea(dpy, pix, win, gc, 0, 0, win_w, win_h, 0, 0);
+    XFlush(dpy);
+}
+
+/* ── Event handling ───────────────────────────────────────────────────── */
+static void do_poll_and_redraw(void)
+{
+    poll_xentop();
+    redraw();
+}
+
+static void handle_event(XEvent *ev)
+{
+    switch (ev->type) {
+    case Expose:
+        if (ev->xexpose.count == 0)
+            redraw();
+        break;
+    case ConfigureNotify:
+        if (ev->xconfigure.width != win_w || ev->xconfigure.height != win_h) {
+            win_w = ev->xconfigure.width;
+            win_h = ev->xconfigure.height;
+            if (pix_valid) { XFreePixmap(dpy, pix); pix_valid = 0; }
+            redraw();
+        }
+        break;
+    case KeyPress: {
+        KeySym ks = XLookupKeysym(&ev->xkey, 0);
+        if (ks == XK_F5)
+            do_poll_and_redraw();
+        else if (ks == XK_q || ks == XK_Escape)
+            exit(0);
+        break;
+    }
+    case ClientMessage:
+        if ((Atom)ev->xclient.data.l[0] == wm_delete)
+            exit(0);
+        break;
+    }
+}
+
+/* ── main ─────────────────────────────────────────────────────────────── */
+int main(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-0") == 0)
+            show_dom0 = 1;
+        else {
+            fprintf(stderr, "usage: xenmon [-0]\n  -0  show Domain-0\n");
+            return 1;
+        }
+    }
+
+    dpy = XOpenDisplay(NULL);
+    if (!dpy) { fprintf(stderr, "xenmon: cannot open display\n"); return 1; }
+    screen = DefaultScreen(dpy);
+
+    poll_xentop();
+    {
+        int n = n_domains > 0 ? n_domains : 1;
+        win_h = n * (DEFAULT_GRAPH_H + SEP_H);
+    }
+
+    XSetWindowAttributes attr;
+    attr.background_pixel = alloc_color(COL_BG);
+    attr.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask;
+
+    win = XCreateWindow(dpy, DefaultRootWindow(dpy),
+                        100, 100, win_w, win_h, 0,
+                        DefaultDepth(dpy, screen), InputOutput,
+                        DefaultVisual(dpy, screen),
+                        CWBackPixel | CWEventMask, &attr);
+
+    XStoreName(dpy, win, "xenmon");
+    wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
+    XSetWMProtocols(dpy, win, &wm_delete, 1);
+    set_wm_hints();
+
+    gc = XCreateGC(dpy, win, 0, NULL);
+
+    font = XftFontOpenName(dpy, screen, "monospace:size=9");
+    if (!font) font = XftFontOpenName(dpy, screen, "fixed:size=9");
+    if (!font) { fprintf(stderr, "xenmon: cannot open font\n"); return 1; }
+
+    xft_draw_pix = NULL;
+    XMapWindow(dpy, win);
+    XFlush(dpy);
+
+    int xfd = ConnectionNumber(dpy);
+
+    while (1) {
+        while (XPending(dpy)) {
+            XEvent ev; XNextEvent(dpy, &ev); handle_event(&ev);
+        }
+
+        redraw();
+
+        struct timeval tv = { POLL_SEC, 0 };
+        fd_set fds; FD_ZERO(&fds); FD_SET(xfd, &fds);
+        int r = select(xfd + 1, &fds, NULL, NULL, &tv);
+
+        if (r > 0) {
+            while (XPending(dpy)) {
+                XEvent ev; XNextEvent(dpy, &ev); handle_event(&ev);
+            }
+        }
+
+        poll_xentop();
+        redraw();
+    }
+
+    return 0;
+}
