@@ -9,6 +9,8 @@
 #include <strings.h>   /* strcasecmp */
 #include <unistd.h>
 #include <math.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <sys/select.h>
 #include <sys/time.h>
 
@@ -19,11 +21,14 @@
 #include <X11/Xft/Xft.h>
 
 /* ── Layout ───────────────────────────────────────────────────────────── */
-#define DEFAULT_GRAPH_H  55
-#define SEP_H            1
-#define POLL_SEC         3
-#define MAX_DOMAINS      64
-#define HISTORY_MAX      2000
+#define WIN_W      190       /* fixed window width */
+#define BAND_H     90        /* fixed per-domain band height (incl. separator) */
+#define SEP_H      1
+#define POLL_SEC     3
+#define _STR(x)      #x
+#define POLL_SEC_STR _STR(POLL_SEC)  /* string version for popen command */
+#define MAX_DOMAINS 64
+#define HISTORY_MAX 2000
 
 /* ── Colors ───────────────────────────────────────────────────────────── */
 #define COL_BG      0x1E1E1E
@@ -52,6 +57,7 @@ static Domain domains[MAX_DOMAINS];
 static int    n_domains    = 0;
 static int    show_dom0    = 0;
 static int    color_counter = 0;
+static int    n_cpus       = 1;
 
 /* ── X11 globals ──────────────────────────────────────────────────────── */
 static Display  *dpy;
@@ -63,9 +69,12 @@ static XftDraw  *xft_draw_pix;
 static XftFont  *font;
 static Atom      wm_delete;
 
-static int win_w    = 640;
-static int win_h    = DEFAULT_GRAPH_H + SEP_H;
-static int pix_valid = 0;
+static int win_w         = WIN_W;
+static int win_h         = BAND_H;
+static int band_h        = BAND_H; /* per-domain band height; recalc on user resize */
+static int n_domains_last = -1;
+static int user_resized  = 0;     /* once user resizes, stop auto-resizing window */
+static int pix_valid     = 0;
 
 /* ── Color helpers ────────────────────────────────────────────────────── */
 typedef struct { unsigned long rgb; unsigned long pixel; } ColorCache;
@@ -139,7 +148,7 @@ static unsigned long label_to_color(const char *label)
     if (!strcasecmp(label, "grey"))   return 0x888A85;
     if (!strcasecmp(label, "blue"))   return 0x3465A4;
     if (!strcasecmp(label, "purple")) return 0x75507B;
-    if (!strcasecmp(label, "black"))  return 0x000000; /* boosted by ensure_visible */
+    if (!strcasecmp(label, "black"))  return 0xFFFFFF; /* boosted by ensure_visible */
 
     /* CSS named colors seen in this setup */
     if (!strcasecmp(label, "darkslategray"))      return 0x2F4F4F;
@@ -238,45 +247,101 @@ static void remove_dead(void)
     n_domains = j;
 }
 
-/* ── xentop polling ───────────────────────────────────────────────────── */
-static void poll_xentop(void)
+/* forward declarations for functions called from process_xentop_line */
+static void maybe_resize(void);
+static void redraw(void);
+
+/* ── Streaming xentop ─────────────────────────────────────────────────── */
+static FILE *xentop_pipe  = NULL;
+static int   xentop_fd    = -1;
+static char  stream_buf[4096];
+static int   stream_len   = 0;
+static int   batch_num    = 0;  /* 0=not started; 1=first(zeros) batch; 2+=real data */
+static int   batch_active = 0;  /* currently collecting domain data */
+
+static void start_xentop_stream(void)
 {
-    FILE *fp = popen("xentop -f -b -i1 2>/dev/null", "r");
-    if (!fp) return;
+    if (xentop_pipe) { pclose(xentop_pipe); xentop_pipe = NULL; xentop_fd = -1; }
+    stream_len   = 0;
+    batch_num    = 0;
+    batch_active = 0;
 
-    for (int i = 0; i < n_domains; i++)
-        domains[i].alive = 0;
+    xentop_pipe = popen("xentop -b -d" POLL_SEC_STR " -i 0 2>/dev/null", "r");
+    if (!xentop_pipe) return;
 
-    char line[512];
-    int header_seen = 0;
-    while (fgets(line, sizeof(line), fp)) {
-        if (!header_seen) {
-            if (strstr(line, "NAME"))
-                header_seen = 1;
-            continue;
+    xentop_fd = fileno(xentop_pipe);
+    int flags = fcntl(xentop_fd, F_GETFL, 0);
+    fcntl(xentop_fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void process_xentop_line(char *line)
+{
+    if (strstr(line, "NAME")) {
+        if (batch_active) {
+            /* previous batch complete — update display */
+            remove_dead();
+            load_qubes_colors(); //FIXME: do we need to do this everytime
+            maybe_resize();
+            redraw();
         }
-
-        char  name[64];
-        float cpu_pct = 0.0f;
-        if (sscanf(line, "%63s %*s %*f %f", name, &cpu_pct) < 2)
-            continue;
-
-        if (!show_dom0 && strcmp(name, "Domain-0") == 0)
-            continue;
-
-        if (!isfinite(cpu_pct) || cpu_pct < 0.0f)
-            cpu_pct = 0.0f;
-
-        Domain *d = find_or_create(name);
-        if (!d) continue;
-
-        d->alive = 1;
-        push_sample(d, cpu_pct);
+        batch_num++;
+        /* skip first batch: xentop has no prior sample so all CPU% are 0 */
+        batch_active = (batch_num >= 2);
+        if (batch_active)
+            for (int i = 0; i < n_domains; i++)
+                domains[i].alive = 0;
+        return;
     }
-    pclose(fp);
 
-    remove_dead();
-    load_qubes_colors();
+    if (!batch_active) return;
+
+    char  name[64];
+    float cpu_pct = 0.0f;
+    if (sscanf(line, "%28s %*s %*f %f", name, &cpu_pct) < 2)
+        return;
+
+    if (!show_dom0 && strcmp(name, "Domain-0") == 0)
+        return;
+
+    size_t nl = strlen(name);
+    if (nl > 3 && strcmp(name + nl - 3, "-dm") == 0)
+        return;
+
+    if (!isfinite(cpu_pct) || cpu_pct < 0.0f)
+        cpu_pct = 0.0f;
+
+    cpu_pct /= n_cpus;
+
+    Domain *d = find_or_create(name);
+    if (!d) return;
+    d->alive = 1;
+    push_sample(d, cpu_pct);
+}
+
+static void read_xentop_stream(void)
+{
+    char    buf[1024];
+    ssize_t n;
+
+    while ((n = read(xentop_fd, buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c == '\r') continue;
+            if (c == '\n') {
+                stream_buf[stream_len] = '\0';
+                if (stream_len > 0)
+                    process_xentop_line(stream_buf);
+                stream_len = 0;
+            } else if (stream_len < (int)sizeof(stream_buf) - 1) {
+                stream_buf[stream_len++] = c;
+            }
+        }
+    }
+
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+        /* xentop exited — restart */
+        start_xentop_stream();
+    }
 }
 
 /* ── Motif / EWMH window hints ────────────────────────────────────────── */
@@ -288,6 +353,7 @@ typedef struct {
 
 static void set_wm_hints(void)
 {
+    /* No titlebar */
     Atom mwm = XInternAtom(dpy, "_MOTIF_WM_HINTS", False);
     MWMHints h = {0};
     h.flags       = 2UL;
@@ -295,10 +361,35 @@ static void set_wm_hints(void)
     XChangeProperty(dpy, win, mwm, mwm, 32, PropModeReplace,
                     (unsigned char *)&h, 5);
 
+    /* Floating utility window */
     Atom net_type    = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE",         False);
     Atom net_utility = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_UTILITY", False);
     XChangeProperty(dpy, win, net_type, XA_ATOM, 32, PropModeReplace,
                     (unsigned char *)&net_utility, 1);
+
+    /* Always on top (set as property before map; also sent as event after map) */
+    Atom net_state = XInternAtom(dpy, "_NET_WM_STATE",       False);
+    Atom net_above = XInternAtom(dpy, "_NET_WM_STATE_ABOVE", False);
+    XChangeProperty(dpy, win, net_state, XA_ATOM, 32, PropModeReplace,
+                    (unsigned char *)&net_above, 1);
+}
+
+static void request_always_on_top(void)
+{
+    /* Tell the running WM to raise us above other windows */
+    Atom net_state = XInternAtom(dpy, "_NET_WM_STATE",       False);
+    Atom net_above = XInternAtom(dpy, "_NET_WM_STATE_ABOVE", False);
+    XEvent ev = {0};
+    ev.type                 = ClientMessage;
+    ev.xclient.window       = win;
+    ev.xclient.message_type = net_state;
+    ev.xclient.format       = 32;
+    ev.xclient.data.l[0]    = 1;          /* _NET_WM_STATE_ADD */
+    ev.xclient.data.l[1]    = (long)net_above;
+    ev.xclient.data.l[2]    = 0;
+    ev.xclient.data.l[3]    = 1;          /* source: normal application */
+    XSendEvent(dpy, DefaultRootWindow(dpy), False,
+               SubstructureRedirectMask | SubstructureNotifyMask, &ev);
 }
 
 /* ── Rendering ────────────────────────────────────────────────────────── */
@@ -315,13 +406,23 @@ static void ensure_pixmap(void)
     }
 }
 
+static void maybe_resize(void)
+{
+    int n = n_domains > 0 ? n_domains : 1;
+    if (n == n_domains_last) return;
+    n_domains_last = n;
+    if (pix_valid) { XFreePixmap(dpy, pix); pix_valid = 0; }
+
+    /* grow/shrink window to fit n domains at the current band_h */
+    if (!user_resized) band_h = BAND_H;
+    win_h = n * band_h;
+    XResizeWindow(dpy, win, win_w, win_h);
+}
+
 static void redraw(void)
 {
     ensure_pixmap();
 
-    int n       = n_domains > 0 ? n_domains : 1;
-    int band_h  = win_h / n;
-    if (band_h < SEP_H + 2) band_h = SEP_H + 2;
     int graph_h = band_h - SEP_H;
     int gw      = win_w > 0 ? win_w : 1;
 
@@ -385,12 +486,6 @@ static void redraw(void)
 }
 
 /* ── Event handling ───────────────────────────────────────────────────── */
-static void do_poll_and_redraw(void)
-{
-    poll_xentop();
-    redraw();
-}
-
 static void handle_event(XEvent *ev)
 {
     switch (ev->type) {
@@ -402,6 +497,11 @@ static void handle_event(XEvent *ev)
         if (ev->xconfigure.width != win_w || ev->xconfigure.height != win_h) {
             win_w = ev->xconfigure.width;
             win_h = ev->xconfigure.height;
+            user_resized = 1;
+            int n = n_domains > 0 ? n_domains : 1;
+            band_h = win_h / n;
+            if (band_h < 1) band_h = 1;
+            n_domains_last = n;
             if (pix_valid) { XFreePixmap(dpy, pix); pix_valid = 0; }
             redraw();
         }
@@ -409,7 +509,7 @@ static void handle_event(XEvent *ev)
     case KeyPress: {
         KeySym ks = XLookupKeysym(&ev->xkey, 0);
         if (ks == XK_F5)
-            do_poll_and_redraw();
+            redraw();
         else if (ks == XK_q || ks == XK_Escape)
             exit(0);
         break;
@@ -433,15 +533,17 @@ int main(int argc, char **argv)
         }
     }
 
+    n_cpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (n_cpus < 1) n_cpus = 1;
+
     dpy = XOpenDisplay(NULL);
     if (!dpy) { fprintf(stderr, "xenmon: cannot open display\n"); return 1; }
     screen = DefaultScreen(dpy);
 
-    poll_xentop();
-    {
-        int n = n_domains > 0 ? n_domains : 1;
-        win_h = n * (DEFAULT_GRAPH_H + SEP_H);
-    }
+    /* start with a single-band window; streaming data will trigger a resize */
+    win_w = WIN_W;
+    win_h = BAND_H;
+    n_domains_last = 1;
 
     XSetWindowAttributes attr;
     attr.background_pixel = alloc_color(COL_BG);
@@ -467,28 +569,35 @@ int main(int argc, char **argv)
     xft_draw_pix = NULL;
     XMapWindow(dpy, win);
     XFlush(dpy);
+    request_always_on_top();
 
     int xfd = ConnectionNumber(dpy);
+    start_xentop_stream();
 
     while (1) {
         while (XPending(dpy)) {
             XEvent ev; XNextEvent(dpy, &ev); handle_event(&ev);
         }
 
-        redraw();
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(xfd, &fds);
+        int maxfd = xfd;
+        if (xentop_fd >= 0) {
+            FD_SET(xentop_fd, &fds);
+            if (xentop_fd > maxfd) maxfd = xentop_fd;
+        }
 
-        struct timeval tv = { POLL_SEC, 0 };
-        fd_set fds; FD_ZERO(&fds); FD_SET(xfd, &fds);
-        int r = select(xfd + 1, &fds, NULL, NULL, &tv);
+        struct timeval tv = { 5, 0 };  /* watchdog timeout */
+        int r = select(maxfd + 1, &fds, NULL, NULL, &tv);
 
         if (r > 0) {
+            if (xentop_fd >= 0 && FD_ISSET(xentop_fd, &fds))
+                read_xentop_stream();
             while (XPending(dpy)) {
                 XEvent ev; XNextEvent(dpy, &ev); handle_event(&ev);
             }
         }
-
-        poll_xentop();
-        redraw();
     }
 
     return 0;
