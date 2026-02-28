@@ -11,6 +11,7 @@
 #include <math.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <signal.h>
 #include <sys/select.h>
 #include <sys/time.h>
 
@@ -75,6 +76,8 @@ static int band_h        = BAND_H; /* per-domain band height; recalc on user res
 static int n_domains_last = -1;
 static int user_resized  = 0;     /* once user resizes, stop auto-resizing window */
 static int pix_valid     = 0;
+static int last_queried_w = 0;
+static int last_queried_h = 0;
 
 /* ── Color helpers ────────────────────────────────────────────────────── */
 typedef struct { unsigned long rgb; unsigned long pixel; } ColorCache;
@@ -323,7 +326,9 @@ static void read_xentop_stream(void)
     char    buf[1024];
     ssize_t n;
 
-    while ((n = read(xentop_fd, buf, sizeof(buf))) > 0) {
+    /* Read one chunk, process it, then return to allow UI responsiveness */
+    n = read(xentop_fd, buf, sizeof(buf));
+    if (n > 0) {
         for (ssize_t i = 0; i < n; i++) {
             char c = buf[i];
             if (c == '\r') continue;
@@ -336,9 +341,7 @@ static void read_xentop_stream(void)
                 stream_buf[stream_len++] = c;
             }
         }
-    }
-
-    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+    } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         /* xentop exited — restart */
         start_xentop_stream();
     }
@@ -353,11 +356,12 @@ typedef struct {
 
 static void set_wm_hints(void)
 {
-    /* No titlebar */
+    /* No titlebar, no decorations, but allow resize */
     Atom mwm = XInternAtom(dpy, "_MOTIF_WM_HINTS", False);
     MWMHints h = {0};
-    h.flags       = 2UL;
-    h.decorations = 0UL;
+    h.flags       = 1UL | 2UL;  /* functions and decorations */
+    h.functions   = (1L << 1) | (1L << 4) | (1L << 5);  /* move, resize, minimize */
+    h.decorations = 0UL;  /* no decorations at all */
     XChangeProperty(dpy, win, mwm, mwm, 32, PropModeReplace,
                     (unsigned char *)&h, 5);
 
@@ -485,6 +489,41 @@ static void redraw(void)
     XFlush(dpy);
 }
 
+/* ── Window size polling ──────────────────────────────────────────────── */
+static void check_window_size(void)
+{
+    XWindowAttributes attr;
+    if (!XGetWindowAttributes(dpy, win, &attr)) {
+        fprintf(stderr, "XGetWindowAttributes failed\n");
+        return;
+    }
+
+
+    if (attr.width != last_queried_w || attr.height != last_queried_h) {
+        win_w = attr.width;
+        win_h = attr.height;
+        last_queried_w = attr.width;
+        last_queried_h = attr.height;
+
+        int n = n_domains > 0 ? n_domains : 1;
+        band_h = win_h / n;
+        if (band_h < 1) band_h = 1;
+
+
+        user_resized = 1;
+        n_domains_last = n;
+        if (pix_valid) { XFreePixmap(dpy, pix); pix_valid = 0; }
+        redraw();
+    }
+}
+
+/* ── Signal handling ──────────────────────────────────────────────────── */
+static void sigint_handler(int sig)
+{
+    (void)sig;
+    exit(0);
+}
+
 /* ── Event handling ───────────────────────────────────────────────────── */
 static void handle_event(XEvent *ev)
 {
@@ -533,6 +572,8 @@ int main(int argc, char **argv)
         }
     }
 
+    signal(SIGINT, sigint_handler);
+
     n_cpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if (n_cpus < 1) n_cpus = 1;
 
@@ -543,6 +584,8 @@ int main(int argc, char **argv)
     /* start with a single-band window; streaming data will trigger a resize */
     win_w = WIN_W;
     win_h = BAND_H;
+    last_queried_w = WIN_W;
+    last_queried_h = BAND_H;
     n_domains_last = 1;
 
     XSetWindowAttributes attr;
@@ -550,7 +593,7 @@ int main(int argc, char **argv)
     attr.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask;
 
     win = XCreateWindow(dpy, DefaultRootWindow(dpy),
-                        100, 100, win_w, win_h, 0,
+                        0, 0, win_w, win_h, 0,
                         DefaultDepth(dpy, screen), InputOutput,
                         DefaultVisual(dpy, screen),
                         CWBackPixel | CWEventMask, &attr);
@@ -559,6 +602,14 @@ int main(int argc, char **argv)
     wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(dpy, win, &wm_delete, 1);
     set_wm_hints();
+
+    /* Allow window to be resized */
+    XSizeHints hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.flags = PMinSize;
+    hints.min_width = 100;
+    hints.min_height = 50;
+    XSetWMNormalHints(dpy, win, &hints);
 
     gc = XCreateGC(dpy, win, 0, NULL);
 
@@ -570,11 +621,14 @@ int main(int argc, char **argv)
     XMapWindow(dpy, win);
     XFlush(dpy);
     request_always_on_top();
+    XSetInputFocus(dpy, win, RevertToNone, CurrentTime);
 
     int xfd = ConnectionNumber(dpy);
     start_xentop_stream();
 
     while (1) {
+        check_window_size();
+
         while (XPending(dpy)) {
             XEvent ev; XNextEvent(dpy, &ev); handle_event(&ev);
         }
@@ -594,9 +648,12 @@ int main(int argc, char **argv)
         if (r > 0) {
             if (xentop_fd >= 0 && FD_ISSET(xentop_fd, &fds))
                 read_xentop_stream();
+            check_window_size();  /* check again after xentop processing */
             while (XPending(dpy)) {
                 XEvent ev; XNextEvent(dpy, &ev); handle_event(&ev);
             }
+        } else {
+            check_window_size();  /* check on timeout too */
         }
     }
 
