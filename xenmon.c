@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
+#include <time.h>
 #include <sys/select.h>
 #include <sys/time.h>
 
@@ -22,8 +23,8 @@
 #include <X11/Xft/Xft.h>
 
 /* ── Layout ───────────────────────────────────────────────────────────── */
-#define WIN_W      190       /* fixed window width */
-#define BAND_H     90        /* fixed per-domain band height (incl. separator) */
+#define WIN_W      100       /* fixed window width */
+#define BAND_H     25        /* fixed per-domain band height (incl. separator) */
 #define SEP_H      1
 #define POLL_SEC     3
 #define _STR(x)      #x
@@ -196,11 +197,15 @@ static void load_qubes_colors(void)
         char *sep = strchr(line, '|');
         if (!sep) continue;
         *sep = '\0';
-        const char *vmname = line;
+        char *vmname = line;
         const char *label  = sep + 1;
 
         if (strcmp(vmname, "NAME") == 0) continue; /* header */
         if (!*vmname || !*label)         continue;
+
+        /* Truncate to match xentop's format specifier (%28s) */
+        if (strlen(vmname) > 28)
+            vmname[28] = '\0';
 
         unsigned long col = label_to_color(label);
 
@@ -261,6 +266,8 @@ static char  stream_buf[4096];
 static int   stream_len   = 0;
 static int   batch_num    = 0;  /* 0=not started; 1=first(zeros) batch; 2+=real data */
 static int   batch_active = 0;  /* currently collecting domain data */
+static time_t last_qvm_ls_time = 0;  /* throttle qvm-ls lookups */
+#define QVM_LS_INTERVAL 30  /* call qvm-ls every N seconds */
 
 static void start_xentop_stream(void)
 {
@@ -269,7 +276,7 @@ static void start_xentop_stream(void)
     batch_num    = 0;
     batch_active = 0;
 
-    xentop_pipe = popen("xentop -b -d" POLL_SEC_STR " -i 0 2>/dev/null", "r");
+    xentop_pipe = popen("xentop -b -d 1 -i 0 2>/dev/null", "r");
     if (!xentop_pipe) return;
 
     xentop_fd = fileno(xentop_pipe);
@@ -283,7 +290,14 @@ static void process_xentop_line(char *line)
         if (batch_active) {
             /* previous batch complete — update display */
             remove_dead();
-            load_qubes_colors(); //FIXME: do we need to do this everytime
+
+            /* Throttle qvm-ls lookups to every QVM_LS_INTERVAL seconds */
+            time_t now = time(NULL);
+            if (now - last_qvm_ls_time >= QVM_LS_INTERVAL) {
+                load_qubes_colors();
+                last_qvm_ls_time = now;
+            }
+
             maybe_resize();
             redraw();
         }
@@ -356,11 +370,11 @@ typedef struct {
 
 static void set_wm_hints(void)
 {
-    /* No titlebar, no decorations, but allow resize */
+    /* No titlebar, no decorations, but allow resize and move */
     Atom mwm = XInternAtom(dpy, "_MOTIF_WM_HINTS", False);
     MWMHints h = {0};
     h.flags       = 1UL | 2UL;  /* functions and decorations */
-    h.functions   = (1L << 1) | (1L << 4) | (1L << 5);  /* move, resize, minimize */
+    h.functions   = (1L << 2) | (1L << 1) | (1L << 4) | (1L << 5);  /* move, resize, maximize, close */
     h.decorations = 0UL;  /* no decorations at all */
     XChangeProperty(dpy, win, mwm, mwm, 32, PropModeReplace,
                     (unsigned char *)&h, 5);
